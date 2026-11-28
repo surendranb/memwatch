@@ -1,0 +1,179 @@
+#!/bin/zsh
+# memwatch: shows one alert when macOS is close to an out-of-memory crash.
+# https://github.com/surendranb/memwatch
+#
+# Usage:
+#   memwatch check                 Read memory once and alert if a crash is close (launchd runs this).
+#   memwatch status                Print the current reading, the alert line, and the biggest apps.
+#   memwatch calibrate [--apply] [DIR]
+#                                  Set the alert line from this Mac's own crash logs.
+#   memwatch version
+
+emulate -L zsh
+
+VERSION="1.0.0"
+DATA_DIR="${MEMWATCH_DIR:-$HOME/Library/Application Support/memwatch}"
+CONFIG="$DATA_DIR/config"
+READINGS="$DATA_DIR/readings.csv"
+LOG="$HOME/Library/Logs/memwatch.log"
+CRASH_LOG_DIR="/Library/Logs/DiagnosticReports"
+
+# Defaults. Override any of these in $CONFIG.
+RAM_MB=$(( $(sysctl -n hw.memsize) / 1048576 ))
+ALERT_COMPRESSOR_MB=$(( RAM_MB * 60 / 100 ))   # alert when the compressor holds this much
+COOLDOWN=300                                   # seconds between alerts
+NEVER_QUIT="Terminal|Finder|iTerm|iTerm2|Ghostty|Warp|WezTerm|kitty|Alacritty|loginwindow|SystemUIServer|Dock|Control Center"
+
+[[ -r "$CONFIG" ]] && source "$CONFIG"
+
+log() { print -r -- "$(date '+%F %T') $*" >> "$LOG" }
+
+# Memory occupied by the macOS compressor, in MB.
+compressor_mb() {
+  vm_stat | awk '/page size of/ {ps=$8} /occupied by compressor/ {gsub(/\./,"",$5); print int($5*ps/1048576)}'
+}
+
+# Memory per app, in MB, biggest first. Groups each process under the .app bundle it runs from.
+top_apps() {
+  local pidfile="$DATA_DIR/.pids"
+  ps -axo pid=,comm= > "$pidfile"
+  top -l 1 -o mem -n 400 -stats pid,mem 2>/dev/null | awk '
+    NR==FNR { line=$0; sub(/^ +/,"",line); p=substr(line,1,index(line," ")-1); path[p]=substr(line,index(line," ")+1); next }
+    /^PID/ { body=1; next }
+    body && NF>=2 {
+      m=$2; sub(/[+-]$/,"",m); u=substr(m,length(m)); v=substr(m,1,length(m)-1)+0
+      mb = (u=="G") ? v*1024 : (u=="K") ? v/1024 : (u=="M") ? v : v/1048576
+      c=path[$1]; app=""
+      if (match(c, /\/[^\/]+\.app\//)) app=substr(c, RSTART+1, RLENGTH-6)
+      else if (c ~ /WebKit/) app="Safari"
+      if (app!="") tot[app]+=mb
+    }
+    END { for (a in tot) printf "%d\t%s\n", tot[a], a }' "$pidfile" - \
+    | sort -rn | grep -v -E $'\t('"$NEVER_QUIT"')$' | tr -d '"\\'
+}
+
+gb() { printf "%.1f GB" $(( ${1:-0} / 1024.0 )) }
+
+read_state() {
+  pressure=$(sysctl -n kern.memorystatus_vm_pressure_level)   # 1 normal, 2 warning, 4 critical
+  free_pct=$(sysctl -n kern.memorystatus_level)
+  comp_mb=$(compressor_mb)
+}
+
+cmd_check() {
+  mkdir -p "$DATA_DIR" "${LOG:h}"
+  read_state
+
+  # Keep every reading for about 7 days, so you can check the alert line after a crash.
+  print -r -- "$(date '+%F %T'),$comp_mb,$free_pct,$pressure" >> "$READINGS"
+  (( $(wc -l < "$READINGS") > 10080 )) && tail -n 8000 "$READINGS" > "$READINGS.tmp" && mv "$READINGS.tmp" "$READINGS"
+  [[ -f "$LOG" ]] && (( $(wc -l < "$LOG") > 2000 )) && tail -n 500 "$LOG" > "$LOG.tmp" && mv "$LOG.tmp" "$LOG"
+
+  (( comp_mb >= ALERT_COMPRESSOR_MB || pressure >= 4 )) || return 0
+
+  local now last
+  now=$(date +%s)
+  last=$(cat "$DATA_DIR/last_alert" 2>/dev/null || print 0)
+  (( now - last < COOLDOWN )) && return 0
+  print -r -- "$now" > "$DATA_DIR/last_alert"
+
+  local -a names sizes
+  local name size
+  while IFS=$'\t' read -r size name; do
+    names+=("$name"); sizes+=("$size")
+  done < <(top_apps | head -n 3)
+
+  log "ALERT compressor=${comp_mb}MB line=${ALERT_COMPRESSOR_MB}MB free=${free_pct}% pressure=$pressure :: ${names[1]} $(gb ${sizes[1]}), ${names[2]} $(gb ${sizes[2]}), ${names[3]} $(gb ${sizes[3]})"
+
+  local buttons='{"Not now"}'
+  (( ${#names} >= 2 )) && buttons="{\"Not now\", \"Quit ${names[2]}\", \"Quit ${names[1]}\"}"
+  (( ${#names} == 1 )) && buttons="{\"Not now\", \"Quit ${names[1]}\"}"
+
+  local choice
+  choice=$(osascript 2>/dev/null <<EOF
+display alert "Crash likely soon: memory almost out" message "Memory is close to the level where macOS starts force-quitting apps. Quit one big app now.
+
+Biggest right now:
+  ${names[1]}  $(gb ${sizes[1]})
+  ${names[2]}  $(gb ${sizes[2]})
+  ${names[3]}  $(gb ${sizes[3]})
+
+Quitting an app frees all of its memory. Most browsers reopen your tabs." as critical buttons $buttons default button "Not now" giving up after 120
+button returned of result
+EOF
+)
+  case "$choice" in
+    "Quit ${names[1]}") log "user quit ${names[1]}"; osascript -e "quit app \"${names[1]}\"" ;;
+    "Quit ${names[2]}") log "user quit ${names[2]}"; osascript -e "quit app \"${names[2]}\"" ;;
+    *) log "user dismissed" ;;
+  esac
+}
+
+cmd_status() {
+  mkdir -p "$DATA_DIR"
+  read_state
+  local state="ok"
+  (( comp_mb >= ALERT_COMPRESSOR_MB || pressure >= 4 )) && state="ALERT"
+  print "state:        $state"
+  print "compressor:   $(gb $comp_mb) (alert at $(gb $ALERT_COMPRESSOR_MB), RAM $(gb $RAM_MB))"
+  print "free memory:  ${free_pct}%"
+  print "pressure:     $pressure (1 normal, 2 warning, 4 critical)"
+  print "biggest apps:"
+  top_apps | head -n 5 | while IFS=$'\t' read -r size name; do print "  $(gb $size)  $name"; done
+}
+
+cmd_calibrate() {
+  local apply=0 dir="$CRASH_LOG_DIR"
+  for arg in "$@"; do
+    case "$arg" in
+      --apply) apply=1 ;;
+      *) dir="$arg" ;;
+    esac
+  done
+
+  local page tmp f size mb min=0 count=0
+  page=$(sysctl -n hw.pagesize)
+  tmp=$(mktemp)
+  for f in "$dir"/JetsamEvent-*.ips(N); do
+    # A crash file has a one-line JSON header, then the JSON body.
+    tail -n +2 "$f" > "$tmp"
+    grep -q '"vm-compressor-space-shortage"' "$tmp" || continue
+    size=$(plutil -extract memoryStatus.compressorSize raw -o - "$tmp" 2>/dev/null) || continue
+    mb=$(( size * page / 1048576 ))
+    print "  ${f:t}  compressor $(gb $mb)"
+    (( count++ ))
+    (( min == 0 || mb < min )) && min=$mb
+  done
+  rm -f "$tmp"
+
+  if (( count == 0 )); then
+    print "No system-wide out-of-memory crashes found in $dir."
+    print "Keeping the default alert line: $(gb $ALERT_COMPRESSOR_MB) (60% of RAM)."
+    return 0
+  fi
+
+  local line=$(( min - 1024 ))
+  (( line < RAM_MB * 40 / 100 )) && line=$(( RAM_MB * 40 / 100 ))
+  print "Found $count crashes. The lowest happened at $(gb $min)."
+  print "Suggested alert line: $(gb $line) (1 GB below the lowest crash)."
+
+  if (( apply )); then
+    mkdir -p "$DATA_DIR"
+    touch "$CONFIG"
+    grep -v '^ALERT_COMPRESSOR_MB=' "$CONFIG" > "$CONFIG.tmp"
+    print "ALERT_COMPRESSOR_MB=$line" >> "$CONFIG.tmp"
+    mv "$CONFIG.tmp" "$CONFIG"
+    print "Saved to $CONFIG."
+  else
+    print "To save it, run: memwatch calibrate --apply"
+  fi
+}
+
+case "${1:-check}" in
+  check)     cmd_check ;;
+  status)    cmd_status ;;
+  calibrate) shift; cmd_calibrate "$@" ;;
+  version)   print "memwatch $VERSION" ;;
+  -h|--help|help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) print -u2 "memwatch: unknown command '$1'. Run 'memwatch help'."; exit 2 ;;
+esac

@@ -1,0 +1,2 @@
+{"bug_type":"298","timestamp":"2026-01-02 10:00:00.00 +0000"}
+{"memoryStatus":{"compressorSize":650000},"processes":[{"name":"Safari","reason":"vm-compressor-space-shortage"}]}

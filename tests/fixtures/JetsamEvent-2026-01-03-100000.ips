@@ -1,0 +1,2 @@
+{"bug_type":"298","timestamp":"2026-01-03 10:00:00.00 +0000"}
+{"memoryStatus":{"compressorSize":100000},"processes":[{"name":"WebContent","reason":"per-process-limit"}]}
